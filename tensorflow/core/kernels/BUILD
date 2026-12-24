@@ -5190,6 +5190,7 @@ tf_kernel_library(
     name = "decode_compressed_op",
     prefix = "decode_compressed_op",
     deps = [
+        "@com_google_absl//absl/base:core_headers",
         "@net_zstd//:zstd",
         "@zlib",
     ] + PARSING_DEPS,

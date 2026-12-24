@@ -23,6 +23,7 @@ limitations under the License.
 #include <limits>
 #include <string>
 
+#include "absl/base/attributes.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "tensorflow/core/framework/op_kernel.h"
@@ -45,50 +46,74 @@ class DecodeCompressedOp : public OpKernel {
  public:
   explicit DecodeCompressedOp(OpKernelConstruction* context)
       : OpKernel(context) {
+    std::string compression_type;
     OP_REQUIRES_OK(context,
-                   context->GetAttr("compression_type", &compression_type_));
-    OP_REQUIRES(context,
-                (compression_type_.empty() || compression_type_ == "ZLIB" ||
-                 compression_type_ == "GZIP" || compression_type_ == "ZSTD"),
-                absl::InvalidArgumentError(kSupportedArgs));
+                   context->GetAttr("compression_type", &compression_type));
+    if (compression_type.empty()) {
+      compression_type_ = CompressionType::kNone;
+    } else if (compression_type == "ZLIB") {
+      compression_type_ = CompressionType::kZlib;
+    } else if (compression_type == "GZIP") {
+      compression_type_ = CompressionType::kGzip;
+    } else if (compression_type == "ZSTD") {
+      compression_type_ = CompressionType::kZstd;
+    } else {
+      OP_REQUIRES(context, false, absl::InvalidArgumentError(kSupportedArgs));
+    }
   }
 
   void Compute(OpKernelContext* context) override {
     const Tensor* bytes_tensor;
     OP_REQUIRES_OK(context, context->input("bytes", &bytes_tensor));
-    if (compression_type_.empty()) {
+    if (compression_type_ == CompressionType::kNone) {
       OP_REQUIRES_OK(context, context->set_output("output", *bytes_tensor));
       return;
     }
-    const auto& bytes_flat = bytes_tensor->flat<tstring>();
-
-    Tensor* output_tensor = nullptr;
-    OP_REQUIRES_OK(context,
-                   context->allocate_output("output", bytes_tensor->shape(),
-                                            &output_tensor));
-    auto output_flat = output_tensor->flat<tstring>();
-    if (compression_type_ == "ZLIB" || compression_type_ == "GZIP") {
-      ZlibInflateStream zlib_stream(/*is_gzip=*/compression_type_ == "GZIP");
-      for (int64_t i = 0; i < bytes_flat.size(); i++) {
-        OP_REQUIRES_OK(context,
-                       zlib_stream.Decode(bytes_flat(i), output_flat(i)));
-      }
-      return;
-    }
-    if (compression_type_ == "ZSTD") {
-      ZstdDecompressor zstd_decompressor;
-      for (int64_t i = 0; i < bytes_flat.size(); i++) {
-        OP_REQUIRES_OK(context,
-                       zstd_decompressor.Decode(bytes_flat(i), output_flat(i)));
-      }
-      return;
-    }
-    // We shouldn't get here, since the constructor validates
-    // `compression_type_`.
-    OP_REQUIRES(context, false, absl::InvalidArgumentError(kSupportedArgs));
+    ComputeCompressed(context, *bytes_tensor);
   }
 
  private:
+  enum class CompressionType : uint8_t { kNone, kZlib, kGzip, kZstd };
+
+  // Kept out-of-line so the uncompressed fast path in `Compute()` avoids
+  // extra prologue/epilogue and TLS setup for decompression.
+  ABSL_ATTRIBUTE_NOINLINE void ComputeCompressed(
+      OpKernelContext* context, const Tensor& bytes_tensor) const {
+    const auto& bytes_flat = bytes_tensor.flat<tstring>();
+
+    Tensor* output_tensor = nullptr;
+    OP_REQUIRES_OK(context,
+                   context->allocate_output("output", bytes_tensor.shape(),
+                                            &output_tensor));
+    if (bytes_flat.size() == 0) {
+      return;
+    }
+    auto output_flat = output_tensor->flat<tstring>();
+    switch (compression_type_) {
+      case CompressionType::kZlib:
+      case CompressionType::kGzip: {
+        ZlibInflateStream zlib_stream(/*is_gzip=*/compression_type_ ==
+                                      CompressionType::kGzip);
+        for (int64_t i = 0; i < bytes_flat.size(); i++) {
+          OP_REQUIRES_OK(context,
+                         zlib_stream.Decode(bytes_flat(i), output_flat(i)));
+        }
+        return;
+      }
+      case CompressionType::kZstd: {
+        static thread_local ZstdDecompressor zstd_decompressor;
+        for (int64_t i = 0; i < bytes_flat.size(); i++) {
+          OP_REQUIRES_OK(
+              context, zstd_decompressor.Decode(bytes_flat(i), output_flat(i)));
+        }
+        return;
+      }
+      case CompressionType::kNone:
+        // Handled in `Compute()` before allocating `output_tensor`.
+        break;
+    }
+  }
+
   // Maximum decompressed size accepted for every compression type (1 GiB).
   // Prevents attacker-controlled inputs ("decompression bombs") from causing
   // unbounded memory growth / OOM.
@@ -269,11 +294,11 @@ class DecodeCompressedOp : public OpKernel {
 
   // NOLINTEND(misc-include-cleaner)
 
-  // Lazily allocates a `ZSTD_DCtx` on the first element that passes the frame
-  // header and size checks, then reuses it for later elements in the same
-  // `Compute()` call. This avoids per-element `ZSTD_createDCtx()` and
-  // `ZSTD_freeDCtx()` allocation churn while keeping `OpKernel` stateless
-  // across concurrent `Compute()` calls.
+  // Lazily allocates a fixed-size ~96 KiB `ZSTD_DCtx` on the first element
+  // that passes the frame header and size checks, then reuses it for later
+  // elements and across `Compute()` calls via `thread_local` reuse, avoiding
+  // per-call `ZSTD_createDCtx()`/`ZSTD_freeDCtx()` allocation churn and freeing
+  // it via `ZSTD_freeDCtx` on thread exit while keeping `OpKernel` stateless.
   class ZstdDecompressor {
    public:
     ZstdDecompressor() = default;
@@ -344,7 +369,7 @@ class DecodeCompressedOp : public OpKernel {
     ZSTD_DCtx* dctx_ = nullptr;
   };
 
-  std::string compression_type_;
+  CompressionType compression_type_ = CompressionType::kNone;
 };
 
 REGISTER_KERNEL_BUILDER(Name("DecodeCompressed").Device(DEVICE_CPU),
